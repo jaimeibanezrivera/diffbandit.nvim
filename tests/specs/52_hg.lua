@@ -57,6 +57,9 @@ echo "$*" >> %q
 if [[ "${1:-}" == "--noninteractive" ]]; then
   shift
 fi
+if [[ "${1:-}" == "--config" ]]; then
+  shift 2
+fi
 sub="${1:-}"
 shift || true
 case "$sub" in
@@ -139,8 +142,8 @@ case "$sub" in
       else
         echo "default (222222222222)"
       fi
-    elif [[ "$*" == *"{count(files)}"* ]]; then
-      printf '%s\x1f2\x1e%s\x1f1\x1e'
+    elif [[ "$*" == *"{diffstat}"* ]]; then
+      printf '%s\x1f2: +5/-3\x1e%s\x1f1: +1/-0\x1e'
     elif [[ "$*" == *"{author|email}"* ]]; then
       printf '%s\x1fAlice\x1falice@example.com\x1f2026-12-16 10:00 +0000\x1fdefault\x1fmain\x1f\x1f%s %s\x1fsecond commit\nbody line'
     else
@@ -161,6 +164,9 @@ case "$sub" in
     ;;
   branches)
     printf 'default\x1f222222222222\n'
+    ;;
+  diff)
+    printf 'diff --git a/app.lua b/app.lua\n--- a/app.lua\n+++ b/app.lua\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n'
     ;;
   add|commit|revert|update|bookmark|merge|graft|backout|pull|push|rm)
     exit 0
@@ -355,12 +361,14 @@ esac
     vcs.log_stats_async(dir, { all = true }, function(s) stats_res = s end)
     assert_eq(vim.wait(2000, function() return stats_res ~= nil end, 15), true, "log_stats_async completes")
     assert_eq(stats_res[c2] and stats_res[c2].files, 2, "log_stats_async parses file count")
+    assert_eq(stats_res[c2].added .. "/" .. stats_res[c2].removed, "5/3", "log_stats_async parses line counts")
 
     local det_res
     vcs.commit_details_async(dir, c2, nil, function(d) det_res = d end)
     assert_eq(vim.wait(2000, function() return det_res ~= nil end, 15), true, "commit_details_async completes")
     assert_eq(det_res.author, "Alice", "commit_details_async parses author")
     assert_eq(#(det_res.files or {}), 1, "commit_details_async loads changed files")
+    assert_eq(det_res.files[1].added .. "/" .. det_res.files[1].removed, "2/1", "commit_details_async counts lines")
 
     local bdet_res
     vcs.branch_details_async(dir, "feat", function(d) bdet_res = d end)
@@ -437,6 +445,20 @@ esac
       assert_eq(cqerr, nil, "real hg commit_queue succeeds")
       assert_eq(#cq.entries, 1, "commit_queue sees 1 changed file")
       assert_eq(cq.entries[1].path, "a.txt", "commit_queue entry is a.txt")
+
+      vim.fn.writefile({ "one", "two", "three", "four" }, real_dir .. "/n.txt")
+      assert_eq(hg_run("commit", "-A", "-m", "add n", "n.txt").code, 0, "commit n.txt")
+      assert_eq(hg_run("rename", "n.txt", "m.txt").code, 0, "rename n.txt")
+      vim.fn.writefile({ "one", "TWO", "three", "four" }, real_dir .. "/m.txt")
+      assert_eq(hg_run("commit", "-m", "rename and edit").code, 0, "commit rename")
+      local tip = vcs.log(real_dir, { max_count = 1 })[1].hash
+      local stats, details
+      vcs.log_stats_async(real_dir, { all = true }, function(s) stats = s end)
+      vcs.commit_details_async(real_dir, tip, nil, function(d) details = d end)
+      assert_eq(vim.wait(5000, function() return stats ~= nil and details ~= nil end, 15), true, "real hg counts load")
+      assert_eq(stats[tip].files, 1, "a rename counts as one file")
+      assert_eq(stats[tip].added .. "/" .. stats[tip].removed, "1/1", "real hg log line counts")
+      assert_eq(details.files[1].added .. "/" .. details.files[1].removed, "1/1", "real hg per-file line counts")
 
       -- Bookmarks + branch details + 3-way merge conflict + resolve.
       assert_eq((vcs.create_branch(real_dir, "main", commits[1].hash)), true, "create main bookmark at tip")

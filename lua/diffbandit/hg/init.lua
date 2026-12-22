@@ -776,7 +776,8 @@ end
 
 function M.log_stats_async(root, opts, callback)
   opts = opts or {}
-  local args = { "log", "-T", "{node}\\x1f{count(files)}\\x1e" }
+  -- diff.git: count a rename as one file.
+  local args = { "--config", "diff.git=1", "log", "-T", "{node}\\x1f{diffstat}\\x1e" }
   if opts.rev and opts.rev ~= "" then
     args[#args + 1] = "-r"
     args[#args + 1] = hg_rev(opts.rev)
@@ -802,11 +803,36 @@ function M.log_stats_async(root, opts, callback)
       record = record:gsub("^\n", "")
       local f = git._private.split_char(record, "\31")
       if f[1] and f[1] ~= "" then
-        stats[f[1]] = { files = tonumber(f[2]) or 0, added = 0, removed = 0 }
+        local files, added, removed = (f[2] or ""):match("^(%d+): %+(%d+)/%-(%d+)")
+        stats[f[1]] = { files = tonumber(files) or 0, added = tonumber(added) or 0, removed = tonumber(removed) or 0 }
       end
     end
     callback(stats, nil)
   end)
+end
+
+local function parse_diff_counts(patch)
+  local counts = {}
+  local current, in_hunk
+  for _, line in ipairs(text.split_lines(patch or "")) do
+    local path = line:match("^diff %-%-git a/.- b/(.+)$")
+    if path then
+      current, in_hunk = { added = 0, removed = 0 }, false
+      counts[normalize_path(path)] = current
+    elseif current then
+      local first = line:sub(1, 1)
+      if line:sub(1, 2) == "@@" then
+        in_hunk = true
+      elseif line:match("^Binary file ") or line == "GIT binary patch" then
+        current.binary = true
+      elseif in_hunk and first == "+" then
+        current.added = current.added + 1
+      elseif in_hunk and first == "-" then
+        current.removed = current.removed + 1
+      end
+    end
+  end
+  return counts
 end
 
 local DETAILS_TEMPLATE = table.concat({
@@ -844,16 +870,27 @@ function M.commit_details_async(root, hash, pathspecs, callback)
     local st_args = { "status", "--change", hg_rev(details.hash), "-mard", "-C" }
     append_pathspecs(st_args, pathspecs)
     hg_async(root, st_args, function(sok, _, sout)
-      if sok then
+      if not sok then
+        callback(details, nil)
+        return
+      end
+      local diff_args = { "diff", "--git", "--change", hg_rev(details.hash) }
+      append_pathspecs(diff_args, pathspecs)
+      hg_async(root, diff_args, function(dok, _, patch)
+        local counts = dok and parse_diff_counts(patch) or {}
         for _, entry in ipairs(parse_status(sout, true)) do
+          local count = counts[entry.path] or {}
           details.files[#details.files + 1] = {
             path = entry.path,
             old_path = entry.old_path,
             status = entry.status,
+            added = count.added,
+            removed = count.removed,
+            binary = count.binary,
           }
         end
-      end
-      callback(details, nil)
+        callback(details, nil)
+      end)
     end)
   end)
 end
